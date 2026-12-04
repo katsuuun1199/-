@@ -13,72 +13,123 @@ TARGET_URL = DOMAIN + "/notice/game/32"
 WEBHOOK_URL = os.environ["WEBHOOK_URL"]
 DATA_FILE = "last_notices.json"
 
-# 通知対象とするタイトルのキーワード（小文字で指定）
 TARGET_KEYWORDS = ["maintenance", "patch notes"]
 
 def is_target_notice(title):
     lower_title = title.lower()
     return any(kw in lower_title for kw in TARGET_KEYWORDS)
 
+def parse_datetime_with_ampm(date_part, time_part, ampm_part, base_year):
+    hour, minute = map(int, time_part.split(":"))
+    if ampm_part:
+        ap = ampm_part.lower().replace(".", "").strip()
+        if ap == "pm" and hour != 12:
+            hour += 12
+        elif ap == "am" and hour == 12:
+            hour = 0
+
+    # "Dec. 2," や "Dec 2" からピリオドとカンマを除去して整形
+    date_clean = re.sub(r"[.,]", "", date_part).strip()
+    date_clean = re.sub(r"\s+", " ", date_clean)
+
+    if "/" in date_clean:
+        parts = date_clean.split("/")
+        month = int(parts[0])
+        day = int(parts[1])
+        year = int(parts[2]) if len(parts) > 2 else base_year
+        return datetime(year, month, day, hour, minute)
+    else:
+        for fmt in ("%b %d %Y", "%B %d %Y"):
+            try:
+                dt_date = datetime.strptime(f"{date_clean} {base_year}", fmt)
+                return dt_date.replace(hour=hour, minute=minute)
+            except ValueError:
+                continue
+    raise ValueError(f"Unsupported date format: {date_part}")
+
 def convert_pst_to_jst(text):
-    # パターン1: "Dec 4, 2026 18:00 - 20:00 PST" や "Dec 4, 2026 18:00 ~ 20:00 PST" の範囲表記
-    def replace_range(match):
-        date_str = match.group(1)
-        year_str = match.group(2)
-        start_time = match.group(3)
-        end_time = match.group(4)
-        tz = match.group(5).upper()
-        offset = 17 if tz == "PST" else 16
+    current_year = datetime.now().year
+    # ハイフン(-)、チルダ(~, ～)、エンダッシュ(–)、エムダッシュ(—)、全角ハイフン(－)をすべて許容
+    dash_pattern = r"[-~～–—－]"
+    date_pattern = r"(?:\d{1,2}/\d{1,2}(?:/\d{2,4})?|[A-Za-z]{3,9}\.?\s+\d{1,2},?)"
+    time_pattern = r"(\d{1,2}:\d{2})\s*(am|pm|a\.m\.|p\.m\.)?"
+    tz_pattern = r"\(?\s*(PST|PDT)\s*\)?"
+
+    # パターン1: "Dec. 2, 11:30 PM – Dec. 3, 12:30 AM (PST)"（開始・終了の両方に日付あり）
+    def replace_two_dates_range(match):
+        d1, t1, ap1, d2, t2, ap2, tz = match.groups()
+        offset = 17 if tz.upper() == "PST" else 16
         try:
-            year = int(year_str) if year_str else datetime.now().year
-            clean_date = date_str.replace(",", "").strip()
-            dt_start = datetime.strptime(f"{clean_date} {year} {start_time}", "%b %d %Y %H:%M")
-            dt_end = datetime.strptime(f"{clean_date} {year} {end_time}", "%b %d %Y %H:%M")
-            if dt_end < dt_start:
-                dt_end += timedelta(days=1)
-            jst_start = dt_start + timedelta(hours=offset)
-            jst_end = dt_end + timedelta(hours=offset)
-            return f"【日本時間: {jst_start.strftime('%m/%d %H:%M')} ～ {jst_end.strftime('%m/%d %H:%M')} JST】（元: {match.group(0)}）"
+            dt1 = parse_datetime_with_ampm(d1, t1, ap1, current_year)
+            dt2 = parse_datetime_with_ampm(d2, t2, ap2, current_year)
+            if dt2 < dt1:
+                dt2 = dt2.replace(year=dt1.year + 1)
+            jst1 = dt1 + timedelta(hours=offset)
+            jst2 = dt2 + timedelta(hours=offset)
+            return f"【日本時間: {jst1.strftime('%m/%d %H:%M')} ~ {jst2.strftime('%m/%d %H:%M')} JST】（元: {match.group(0)}）"
         except Exception:
             return match.group(0)
 
     text = re.sub(
-        r"([A-Za-z]{3,9}\s+\d{1,2},?)\s*(\d{4})?\s+(\d{1,2}:\d{2})\s*[-~～]\s*(\d{1,2}:\d{2})\s*(PST|PDT)",
-        replace_range,
+        rf"({date_pattern})\s*{time_pattern}\s*{dash_pattern}\s*({date_pattern})\s*{time_pattern}\s*{tz_pattern}",
+        replace_two_dates_range,
         text,
         flags=re.IGNORECASE
     )
 
-    # パターン2: "Dec 4, 2026 18:00 PST" 単体表記
-    def replace_full_date(match):
-        date_str = match.group(1)
-        year_str = match.group(2)
-        time_str = match.group(3)
-        tz = match.group(4).upper()
-        offset = 17 if tz == "PST" else 16
+    # パターン2: "Dec. 2, 11:30 PM – 12:30 AM (PST)"（開始側のみ日付あり）
+    def replace_one_date_range(match):
+        d1, t1, ap1, t2, ap2, tz = match.groups()
+        offset = 17 if tz.upper() == "PST" else 16
         try:
-            year = int(year_str) if year_str else datetime.now().year
-            clean_date = date_str.replace(",", "").strip()
-            dt = datetime.strptime(f"{clean_date} {year} {time_str}", "%b %d %Y %H:%M")
-            jst_dt = dt + timedelta(hours=offset)
-            return f"【日本時間: {jst_dt.strftime('%m/%d %H:%M')} JST】（元: {match.group(0)}）"
+            dt1 = parse_datetime_with_ampm(d1, t1, ap1, current_year)
+            dt2 = parse_datetime_with_ampm(d1, t2, ap2, current_year)
+            if dt2 < dt1:
+                dt2 += timedelta(days=1)
+            jst1 = dt1 + timedelta(hours=offset)
+            jst2 = dt2 + timedelta(hours=offset)
+            return f"【日本時間: {jst1.strftime('%m/%d %H:%M')} ~ {jst2.strftime('%m/%d %H:%M')} JST】（元: {match.group(0)}）"
         except Exception:
             return match.group(0)
 
     text = re.sub(
-        r"(?<!元:\s)([A-Za-z]{3,9}\s+\d{1,2},?)\s*(\d{4})?\s+(\d{1,2}:\d{2})\s*(PST|PDT)",
-        replace_full_date,
+        rf"(?<!元:\s)({date_pattern})\s*{time_pattern}\s*{dash_pattern}\s*{time_pattern}\s*{tz_pattern}",
+        replace_one_date_range,
         text,
         flags=re.IGNORECASE
     )
 
-    # パターン3: "18:00 - 20:00 PST" や "18:00 PST" など時刻のみの場合
+    # パターン3: "Dec. 2, 11:30 PM (PST)"（単体日時）
+    def replace_single_datetime(match):
+        d1, t1, ap1, tz = match.groups()
+        offset = 17 if tz.upper() == "PST" else 16
+        try:
+            dt1 = parse_datetime_with_ampm(d1, t1, ap1, current_year)
+            jst1 = dt1 + timedelta(hours=offset)
+            return f"【日本時間: {jst1.strftime('%m/%d %H:%M')} JST】（元: {match.group(0)}）"
+        except Exception:
+            return match.group(0)
+
+    text = re.sub(
+        rf"(?<!元:\s)({date_pattern})\s*{time_pattern}\s*{tz_pattern}",
+        replace_single_datetime,
+        text,
+        flags=re.IGNORECASE
+    )
+
+    # パターン4: "11:30 PM (PST)" など時刻＋PSTのみの場合
     def replace_time_only(match):
-        time_str = match.group(1)
-        tz = match.group(2).upper()
-        offset = 17 if tz == "PST" else 16
+        t1, ap1, tz = match.groups()
+        offset = 17 if tz.upper() == "PST" else 16
         try:
-            dt = datetime.strptime(time_str, "%H:%M")
+            hour, minute = map(int, t1.split(":"))
+            if ap1:
+                ap = ap1.lower().replace(".", "").strip()
+                if ap == "pm" and hour != 12:
+                    hour += 12
+                elif ap == "am" and hour == 12:
+                    hour = 0
+            dt = datetime(2000, 1, 1, hour, minute)
             jst_dt = dt + timedelta(hours=offset)
             day_note = "翌日" if jst_dt.day > dt.day else ""
             return f"{day_note}{jst_dt.strftime('%H:%M')} JST（元: {match.group(0)}）"
@@ -86,34 +137,54 @@ def convert_pst_to_jst(text):
             return match.group(0)
 
     text = re.sub(
-        r"(?<!元:\s)(?<!\d{2}:\d{2}\s[-~～]\s)(\b\d{1,2}:\d{2})\s*(PST|PDT)\b",
+        rf"(?<!元:\s)(\b\d{{1,2}}:\d{{2}})\s*(am|pm|a\.m\.|p\.m\.)?\s*{tz_pattern}",
         replace_time_only,
         text,
         flags=re.IGNORECASE
     )
     return text
 
-def translate_to_ja(text):
-    clean_text = text[:1200]
+def translate_to_ja_preserving_jst(text):
+    # 1. 先にPST→JST（24時間表記）へ変換
+    converted = convert_pst_to_jst(text)
+
+    # 2. 【日本時間: ...】の部分がGoogle翻訳で「午前・午後」に書き換えられないよう一時退避する
+    placeholders = {}
+    def hide_jst_block(match):
+        key = f"JSTBLOCK{len(placeholders)}END"
+        placeholders[key] = match.group(0)
+        return key
+
+    text_for_trans = re.sub(r"【日本時間:.*?（元:.*?）", hide_jst_block, converted)
+    clean_text = text_for_trans[:1200]
+
+    # 3. 日本語へ翻訳
     time.sleep(2)
+    translated = None
     try:
-        res = GoogleTranslator(source="auto", target="ja").translate(clean_text)
-        if res:
-            return res
+        translated = GoogleTranslator(source="auto", target="ja").translate(clean_text)
     except Exception as e:
         print("Google翻訳制限のため予備エンジンへ切替:", e)
 
-    try:
-        chunks = [clean_text[i:i+450] for i in range(0, len(clean_text), 450)]
-        translated_chunks = []
-        for chunk in chunks:
-            time.sleep(1)
-            t = MyMemoryTranslator(source="en-GB", target="ja-JP").translate(chunk)
-            translated_chunks.append(t if t else chunk)
-        return "".join(translated_chunks)
-    except Exception as e2:
-        print("予備翻訳エラー:", e2)
-        return clean_text
+    if not translated:
+        try:
+            chunks = [clean_text[i:i+450] for i in range(0, len(clean_text), 450)]
+            translated_chunks = []
+            for chunk in chunks:
+                time.sleep(1)
+                t = MyMemoryTranslator(source="en-GB", target="ja-JP").translate(chunk)
+                translated_chunks.append(t if t else chunk)
+            translated = "".join(translated_chunks)
+        except Exception as e2:
+            print("予備翻訳エラー:", e2)
+            translated = clean_text
+
+    # 4. 退避していた【日本時間: 12/03 16:30 ~ 12/03 17:30 JST】をそのまま元に戻す
+    for key, original_jst in placeholders.items():
+        translated = translated.replace(key, original_jst)
+        translated = translated.replace(key.lower(), original_jst)
+
+    return translated
 
 def clean_article_body(raw_text, title):
     lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
@@ -180,7 +251,6 @@ def fetch_notices_with_details():
         else:
             last_ids = []
 
-        # 新着のうち、Maintenance または Patch Notes に該当する記事のみ抽出
         new_notices = [
             n for n in notices
             if n["id"] not in last_ids and is_target_notice(n["raw_title"])
@@ -196,66 +266,3 @@ def fetch_notices_with_details():
                 page.wait_for_timeout(5000)
 
                 article_url = page.url
-                article_raw = page.locator("body").inner_text()
-                article_body = clean_article_body(article_raw, item["raw_title"])
-
-                detailed_new_items.append({
-                    "id": item["id"],
-                    "title": item["raw_title"],
-                    "url": article_url,
-                    "body": article_body
-                })
-
-                page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=60000)
-                page.wait_for_timeout(4000)
-            except Exception as e:
-                print(f"記事詳細の取得をスキップ ({item['id']}):", e)
-                detailed_new_items.append({
-                    "id": item["id"],
-                    "title": item["raw_title"],
-                    "url": TARGET_URL,
-                    "body": ""
-                })
-
-        browser.close()
-        return [n["id"] for n in notices], detailed_new_items
-
-def main():
-    all_ids, new_items = fetch_notices_with_details()
-    if not all_ids:
-        print("お知らせが取得できませんでした。")
-        return
-
-    if new_items:
-        for item in new_items:
-            jst_title = convert_pst_to_jst(item["id"])
-            ja_title = translate_to_ja(jst_title)
-
-            if item["body"]:
-                jst_body = convert_pst_to_jst(item["body"])
-                ja_body = translate_to_ja(jst_body)
-                ja_body = ja_body[:1400]
-                message = (
-                    f"🔔 **The World Of Magic 新着お知らせ**\n"
-                    f"**{ja_title}**\n"
-                    f"{item['url']}\n"
-                    f"━━━━━━━━━━━━━━\n"
-                    f"{ja_body}"
-                )
-            else:
-                message = (
-                    f"🔔 **The World Of Magic 新着お知らせ**\n"
-                    f"**{ja_title}**\n"
-                    f"{item['url']}"
-                )
-
-            payload = {"content": message}
-            res = requests.post(WEBHOOK_URL, json=payload)
-            print(f"Discord送信結果: {res.status_code}")
-
-    # 対象外の記事も含めて既読リストを最新化しておく
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(all_ids, f, ensure_ascii=False, indent=2)
-
-if __name__ == "__main__":
-    main()

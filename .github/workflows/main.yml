@@ -32,8 +32,10 @@ jobs:
 
       - name: 変更があれば保存する
         run: |
-          git config user.name "github-actions"
-          git config user.email "github-actions@github.com"
-          git add last_notices.json
-          git commit -m "Update notices" || exit 0
-          git push
+          if [ -f last_notices.json ]; then
+            git config user.name "github-actions"
+            git config user.email "github-actions@github.com"
+            git add last_notices.json
+            git commit -m "Update notices" || exit 0
+            git push
+          fi

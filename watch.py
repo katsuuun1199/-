@@ -3,13 +3,13 @@ import json
 import requests
 from playwright.sync_api import sync_playwright
 
-TARGET_URL = "https://withhive.com"
+TOP_URL = "https://withhive.com"
+TARGET_URL = "https://withhive.comnotice/game/32"
 WEBHOOK_URL = os.environ["WEBHOOK_URL"]
 DATA_FILE = "last_notices.json"
 
 def fetch_notices():
     with sync_playwright() as p:
-        # Bot判定を回避するための起動オプションを追加
         browser = p.chromium.launch(
             headless=True,
             args=[
@@ -23,29 +23,39 @@ def fetch_notices():
             viewport={"width": 1280, "height": 800},
             locale="ja-JP"
         )
-        # 自動操作フラグ(webdriver)を隠す
         context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
 
         page = context.new_page()
-        page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_timeout(7000)
 
-        # 画面にどんな文字が表示されているか確認用に出力
+        # ① まずトップページを開いて正規の訪問履歴（Cookie）を作る
+        page.goto(TOP_URL, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(3000)
+
+        # ② その後、お知らせページへ移動する
+        page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(6000)
+
+        print("現在のURL:", page.url)
+
         body_text = page.locator("body").inner_text()
         lines_all = [line.strip() for line in body_text.splitlines() if line.strip()]
         
         notices = []
-        # お知らせの行・タイトルを幅広く抽出
-        for line in lines_all:
-            # 日付（2026- や 2025- など）を含む行や、長めのお知らせタイトルを抽出
-            if any(y in line for y in ["2024-", "2025-", "2026-", "2027-"]) and len(line) > 10:
-                if line not in notices:
-                    notices.append(line)
+        # お知らせの行（日付を含む行、またはお知らせリスト内の項目）を抽出
+        for i, line in enumerate(lines_all):
+            if any(y in line for y in ["2024-", "2025-", "2026-", "2027-", "2024.", "2025.", "2026.", "2027."]):
+                # 日付だけの行だった場合、直前の行（タイトル）と結合する
+                if len(line) <= 12 and i > 0:
+                    entry = f"{lines_all[i-1]} ({line})"
+                else:
+                    entry = line
+                if entry not in notices and len(entry) > 8:
+                    notices.append(entry)
 
         print(f"取得できたお知らせ件数: {len(notices)}件")
         if not notices:
-            print("--- 画面に表示されている文字（先頭15行） ---")
-            for sample in lines_all[:15]:
+            print("--- 画面に表示されている文字（先頭20行） ---")
+            for sample in lines_all[:20]:
                 print(sample)
 
         browser.close()

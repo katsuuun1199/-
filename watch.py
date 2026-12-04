@@ -1,9 +1,10 @@
 import os
 import re
+import time
 import json
 import requests
 from datetime import datetime, timedelta
-from deep_translator import GoogleTranslator
+from deep_translator import GoogleTranslator, MyMemoryTranslator
 from playwright.sync_api import sync_playwright
 
 DOMAIN = "https://withhive.com"
@@ -11,6 +12,13 @@ TOP_URL = DOMAIN + "/"
 TARGET_URL = DOMAIN + "/notice/game/32"
 WEBHOOK_URL = os.environ["WEBHOOK_URL"]
 DATA_FILE = "last_notices.json"
+
+# 通知対象とするタイトルのキーワード（小文字で指定）
+TARGET_KEYWORDS = ["maintenance", "patch notes"]
+
+def is_target_notice(title):
+    lower_title = title.lower()
+    return any(kw in lower_title for kw in TARGET_KEYWORDS)
 
 def convert_pst_to_jst(text):
     # パターン1: "Dec 4, 2026 18:00 - 20:00 PST" や "Dec 4, 2026 18:00 ~ 20:00 PST" の範囲表記
@@ -86,17 +94,28 @@ def convert_pst_to_jst(text):
     return text
 
 def translate_to_ja(text):
+    clean_text = text[:1200]
+    time.sleep(2)
     try:
-        # 長文でもエラーにならないよう1500文字以内に収めて翻訳
-        clean_text = text[:1500]
-        translated = GoogleTranslator(source="auto", target="ja").translate(clean_text)
-        return translated if translated else clean_text
+        res = GoogleTranslator(source="auto", target="ja").translate(clean_text)
+        if res:
+            return res
     except Exception as e:
-        print("翻訳エラー:", e)
-        return text
+        print("Google翻訳制限のため予備エンジンへ切替:", e)
+
+    try:
+        chunks = [clean_text[i:i+450] for i in range(0, len(clean_text), 450)]
+        translated_chunks = []
+        for chunk in chunks:
+            time.sleep(1)
+            t = MyMemoryTranslator(source="en-GB", target="ja-JP").translate(chunk)
+            translated_chunks.append(t if t else chunk)
+        return "".join(translated_chunks)
+    except Exception as e2:
+        print("予備翻訳エラー:", e2)
+        return clean_text
 
 def clean_article_body(raw_text, title):
-    # ヘッダー・フッターなどの不要な共通メニュー文字を除去して本文だけを抽出
     lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
     filtered = []
     skip_words = [
@@ -135,7 +154,6 @@ def fetch_notices_with_details():
 
         page = context.new_page()
 
-        # トップページ経由でお知らせ一覧へアクセス
         page.goto(TOP_URL, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(3000)
         page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=60000)
@@ -156,20 +174,22 @@ def fetch_notices_with_details():
                 if entry not in [n["id"] for n in notices] and len(entry) > 8:
                     notices.append({"id": entry, "raw_title": raw_title})
 
-        # 既存データを読み込み、新着記事だけを特定
         if os.path.exists(DATA_FILE):
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 last_ids = json.load(f)
         else:
             last_ids = []
 
-        new_notices = [n for n in notices if n["id"] not in last_ids]
+        # 新着のうち、Maintenance または Patch Notes に該当する記事のみ抽出
+        new_notices = [
+            n for n in notices
+            if n["id"] not in last_ids and is_target_notice(n["raw_title"])
+        ]
+        print(f"新着の対象記事数（Maintenance / Patch Notes）: {len(new_notices)}件")
 
-        # 新着記事がある場合、上位3件まで実際にクリックして本文を取得
         detailed_new_items = []
         for item in new_notices[:3]:
             try:
-                # タイトルの一部を含む要素を探してクリック
                 search_key = item["raw_title"][:25]
                 target_elem = page.get_by_text(search_key, exact=False).first
                 target_elem.click(timeout=10000)
@@ -186,7 +206,6 @@ def fetch_notices_with_details():
                     "body": article_body
                 })
 
-                # 一覧ページに戻る
                 page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(4000)
             except Exception as e:
@@ -215,7 +234,6 @@ def main():
             if item["body"]:
                 jst_body = convert_pst_to_jst(item["body"])
                 ja_body = translate_to_ja(jst_body)
-                # Discordの1メッセージ上限(2000文字)を超えないよう調整
                 ja_body = ja_body[:1400]
                 message = (
                     f"🔔 **The World Of Magic 新着お知らせ**\n"
@@ -235,8 +253,9 @@ def main():
             res = requests.post(WEBHOOK_URL, json=payload)
             print(f"Discord送信結果: {res.status_code}")
 
-        with open(DATA_FILE, "w", encoding="utf-8") as f:
-            json.dump(all_ids, f, ensure_ascii=False, indent=2)
+    # 対象外の記事も含めて既読リストを最新化しておく
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(all_ids, f, ensure_ascii=False, indent=2)
 
 if __name__ == "__main__":
     main()

@@ -9,36 +9,44 @@ DATA_FILE = "last_notices.json"
 
 def fetch_notices():
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        # Bot判定を回避するための起動オプションを追加
+        browser = p.chromium.launch(
+            headless=True,
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+                "--disable-dev-shm-usage"
+            ]
         )
+        context = browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            viewport={"width": 1280, "height": 800},
+            locale="ja-JP"
+        )
+        # 自動操作フラグ(webdriver)を隠す
+        context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+
         page = context.new_page()
-        page.goto(TARGET_URL, wait_until="networkidle", timeout=60000)
-        page.wait_for_timeout(5000)
+        page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(7000)
 
+        # 画面にどんな文字が表示されているか確認用に出力
+        body_text = page.locator("body").inner_text()
+        lines_all = [line.strip() for line in body_text.splitlines() if line.strip()]
+        
         notices = []
-        # お知らせ一覧の行（テーブルの行やリスト項目）からタイトルを取得
-        rows = page.locator("table tbody tr, .board_list li, .notice_list li, [class*='list'] tr").all()
-        for row in rows:
-            text = " ".join(row.inner_text().split())
-            # 「一致する記事がありません」等のメッセージや短すぎる行を除外
-            if len(text) > 8 and "No search results" not in text and "일치하는 게시물이 없습니다" not in text:
-                if text not in notices:
-                    notices.append(text)
-
-        # 上記で見つからない場合、リンク要素すべてをバックアップとして確認
-        if not notices:
-            for link in page.locator("a").all():
-                href = link.get_attribute("href") or ""
-                text = " ".join(link.inner_text().split())
-                if "/notice/" in href and "/game/" not in href and len(text) > 5:
-                    if text not in notices:
-                        notices.append(text)
+        # お知らせの行・タイトルを幅広く抽出
+        for line in lines_all:
+            # 日付（2026- や 2025- など）を含む行や、長めのお知らせタイトルを抽出
+            if any(y in line for y in ["2024-", "2025-", "2026-", "2027-"]) and len(line) > 10:
+                if line not in notices:
+                    notices.append(line)
 
         print(f"取得できたお知らせ件数: {len(notices)}件")
-        for n in notices[:3]:
-            print("サンプル:", n)
+        if not notices:
+            print("--- 画面に表示されている文字（先頭15行） ---")
+            for sample in lines_all[:15]:
+                print(sample)
 
         browser.close()
         return notices

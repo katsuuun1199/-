@@ -4,7 +4,7 @@ import requests
 from playwright.sync_api import sync_playwright
 
 TOP_URL = "https://withhive.com"
-TARGET_URL = "https://withhive.comnotice/game/32"
+TARGET_URL = "https://withhive.com/notice/game/32"
 WEBHOOK_URL = os.environ["WEBHOOK_URL"]
 DATA_FILE = "last_notices.json"
 

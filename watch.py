@@ -12,14 +12,12 @@ TOP_URL = DOMAIN + "/"
 TARGET_URL = DOMAIN + "/notice/game/32"
 WEBHOOK_URL = os.environ["WEBHOOK_URL"]
 DATA_FILE = "last_notices.json"
-
 TARGET_KEYWORDS = ["maintenance", "patch notes"]
 
 def is_target_notice(title):
-    lower_title = title.lower()
-    return any(kw in lower_title for kw in TARGET_KEYWORDS)
+    return any(kw in title.lower() for kw in TARGET_KEYWORDS)
 
-def parse_datetime_with_ampm(date_part, time_part, ampm_part, base_year):
+def parse_dt(date_part, time_part, ampm_part, base_year):
     hour, minute = map(int, time_part.split(":"))
     if ampm_part:
         ap = ampm_part.lower().replace(".", "").strip()
@@ -27,242 +25,162 @@ def parse_datetime_with_ampm(date_part, time_part, ampm_part, base_year):
             hour += 12
         elif ap == "am" and hour == 12:
             hour = 0
-
-    # "Dec. 2," や "Dec 2" からピリオドとカンマを除去して整形
-    date_clean = re.sub(r"[.,]", "", date_part).strip()
-    date_clean = re.sub(r"\s+", " ", date_clean)
-
+    date_clean = re.sub(r"\s+", " ", re.sub(r"[.,]", "", date_part)).strip()
     if "/" in date_clean:
-        parts = date_clean.split("/")
-        month = int(parts[0])
-        day = int(parts[1])
-        year = int(parts[2]) if len(parts) > 2 else base_year
-        return datetime(year, month, day, hour, minute)
-    else:
-        for fmt in ("%b %d %Y", "%B %d %Y"):
-            try:
-                dt_date = datetime.strptime(f"{date_clean} {base_year}", fmt)
-                return dt_date.replace(hour=hour, minute=minute)
-            except ValueError:
-                continue
-    raise ValueError(f"Unsupported date format: {date_part}")
+        p = date_clean.split("/")
+        return datetime(int(p[2]) if len(p) > 2 else base_year, int(p[0]), int(p[1]), hour, minute)
+    for fmt in ("%b %d %Y", "%B %d %Y"):
+        try:
+            return datetime.strptime(f"{date_clean} {base_year}", fmt).replace(hour=hour, minute=minute)
+        except ValueError:
+            continue
+    raise ValueError("Unsupported date")
 
 def convert_pst_to_jst(text):
-    current_year = datetime.now().year
-    # ハイフン(-)、チルダ(~, ～)、エンダッシュ(–)、エムダッシュ(—)、全角ハイフン(－)をすべて許容
-    dash_pattern = r"[-~～–—－]"
-    date_pattern = r"(?:\d{1,2}/\d{1,2}(?:/\d{2,4})?|[A-Za-z]{3,9}\.?\s+\d{1,2},?)"
-    time_pattern = r"(\d{1,2}:\d{2})\s*(am|pm|a\.m\.|p\.m\.)?"
-    tz_pattern = r"\(?\s*(PST|PDT)\s*\)?"
+    cy = datetime.now().year
+    dash = r"[-~～–—－]"
+    d_pat = r"(?:\d{1,2}/\d{1,2}(?:/\d{2,4})?|[A-Za-z]{3,9}\.?\s+\d{1,2},?)"
+    t_pat = r"(\d{1,2}:\d{2})\s*(am|pm|a\.m\.|p\.m\.)?"
+    tz_pat = r"\(?\s*(PST|PDT)\s*\)?"
 
-    # パターン1: "Dec. 2, 11:30 PM – Dec. 3, 12:30 AM (PST)"（開始・終了の両方に日付あり）
-    def replace_two_dates_range(match):
-        d1, t1, ap1, d2, t2, ap2, tz = match.groups()
-        offset = 17 if tz.upper() == "PST" else 16
+    def rep_two(m):
+        d1, t1, ap1, d2, t2, ap2, tz = m.groups()
+        off = 17 if tz.upper() == "PST" else 16
         try:
-            dt1 = parse_datetime_with_ampm(d1, t1, ap1, current_year)
-            dt2 = parse_datetime_with_ampm(d2, t2, ap2, current_year)
+            dt1 = parse_dt(d1, t1, ap1, cy)
+            dt2 = parse_dt(d2, t2, ap2, cy)
             if dt2 < dt1:
                 dt2 = dt2.replace(year=dt1.year + 1)
-            jst1 = dt1 + timedelta(hours=offset)
-            jst2 = dt2 + timedelta(hours=offset)
-            return f"【日本時間: {jst1.strftime('%m/%d %H:%M')} ~ {jst2.strftime('%m/%d %H:%M')} JST】（元: {match.group(0)}）"
+            j1, j2 = dt1 + timedelta(hours=off), dt2 + timedelta(hours=off)
+            return f"【日本時間: {j1.strftime('%m/%d %H:%M')} ~ {j2.strftime('%m/%d %H:%M')} JST】（元: {m.group(0)}）"
         except Exception:
-            return match.group(0)
+            return m.group(0)
 
-    text = re.sub(
-        rf"({date_pattern})\s*{time_pattern}\s*{dash_pattern}\s*({date_pattern})\s*{time_pattern}\s*{tz_pattern}",
-        replace_two_dates_range,
-        text,
-        flags=re.IGNORECASE
-    )
+    text = re.sub(rf"({d_pat})\s*{t_pat}\s*{dash}\s*({d_pat})\s*{t_pat}\s*{tz_pat}", rep_two, text, flags=re.IGNORECASE)
 
-    # パターン2: "Dec. 2, 11:30 PM – 12:30 AM (PST)"（開始側のみ日付あり）
-    def replace_one_date_range(match):
-        d1, t1, ap1, t2, ap2, tz = match.groups()
-        offset = 17 if tz.upper() == "PST" else 16
+    def rep_one(m):
+        d1, t1, ap1, t2, ap2, tz = m.groups()
+        off = 17 if tz.upper() == "PST" else 16
         try:
-            dt1 = parse_datetime_with_ampm(d1, t1, ap1, current_year)
-            dt2 = parse_datetime_with_ampm(d1, t2, ap2, current_year)
+            dt1 = parse_dt(d1, t1, ap1, cy)
+            dt2 = parse_dt(d1, t2, ap2, cy)
             if dt2 < dt1:
                 dt2 += timedelta(days=1)
-            jst1 = dt1 + timedelta(hours=offset)
-            jst2 = dt2 + timedelta(hours=offset)
-            return f"【日本時間: {jst1.strftime('%m/%d %H:%M')} ~ {jst2.strftime('%m/%d %H:%M')} JST】（元: {match.group(0)}）"
+            j1, j2 = dt1 + timedelta(hours=off), dt2 + timedelta(hours=off)
+            return f"【日本時間: {j1.strftime('%m/%d %H:%M')} ~ {j2.strftime('%m/%d %H:%M')} JST】（元: {m.group(0)}）"
         except Exception:
-            return match.group(0)
+            return m.group(0)
 
-    text = re.sub(
-        rf"(?<!元:\s)({date_pattern})\s*{time_pattern}\s*{dash_pattern}\s*{time_pattern}\s*{tz_pattern}",
-        replace_one_date_range,
-        text,
-        flags=re.IGNORECASE
-    )
+    text = re.sub(rf"(?<!元:\s)({d_pat})\s*{t_pat}\s*{dash}\s*{t_pat}\s*{tz_pat}", rep_one, text, flags=re.IGNORECASE)
 
-    # パターン3: "Dec. 2, 11:30 PM (PST)"（単体日時）
-    def replace_single_datetime(match):
-        d1, t1, ap1, tz = match.groups()
-        offset = 17 if tz.upper() == "PST" else 16
+    def rep_single(m):
+        d1, t1, ap1, tz = m.groups()
+        off = 17 if tz.upper() == "PST" else 16
         try:
-            dt1 = parse_datetime_with_ampm(d1, t1, ap1, current_year)
-            jst1 = dt1 + timedelta(hours=offset)
-            return f"【日本時間: {jst1.strftime('%m/%d %H:%M')} JST】（元: {match.group(0)}）"
+            j1 = parse_dt(d1, t1, ap1, cy) + timedelta(hours=off)
+            return f"【日本時間: {j1.strftime('%m/%d %H:%M')} JST】（元: {m.group(0)}）"
         except Exception:
-            return match.group(0)
+            return m.group(0)
 
-    text = re.sub(
-        rf"(?<!元:\s)({date_pattern})\s*{time_pattern}\s*{tz_pattern}",
-        replace_single_datetime,
-        text,
-        flags=re.IGNORECASE
-    )
-
-    # パターン4: "11:30 PM (PST)" など時刻＋PSTのみの場合
-    def replace_time_only(match):
-        t1, ap1, tz = match.groups()
-        offset = 17 if tz.upper() == "PST" else 16
-        try:
-            hour, minute = map(int, t1.split(":"))
-            if ap1:
-                ap = ap1.lower().replace(".", "").strip()
-                if ap == "pm" and hour != 12:
-                    hour += 12
-                elif ap == "am" and hour == 12:
-                    hour = 0
-            dt = datetime(2000, 1, 1, hour, minute)
-            jst_dt = dt + timedelta(hours=offset)
-            day_note = "翌日" if jst_dt.day > dt.day else ""
-            return f"{day_note}{jst_dt.strftime('%H:%M')} JST（元: {match.group(0)}）"
-        except Exception:
-            return match.group(0)
-
-    text = re.sub(
-        rf"(?<!元:\s)(\b\d{{1,2}}:\d{{2}})\s*(am|pm|a\.m\.|p\.m\.)?\s*{tz_pattern}",
-        replace_time_only,
-        text,
-        flags=re.IGNORECASE
-    )
+    text = re.sub(rf"(?<!元:\s)({d_pat})\s*{t_pat}\s*{tz_pat}", rep_single, text, flags=re.IGNORECASE)
     return text
 
-def translate_to_ja_preserving_jst(text):
-    # 1. 先にPST→JST（24時間表記）へ変換
+def translate_to_ja(text):
     converted = convert_pst_to_jst(text)
+    holders = {}
+    def hide(m):
+        k = f"JSTBLK{len(holders)}END"
+        holders[k] = m.group(0)
+        return k
 
-    # 2. 【日本時間: ...】の部分がGoogle翻訳で「午前・午後」に書き換えられないよう一時退避する
-    placeholders = {}
-    def hide_jst_block(match):
-        key = f"JSTBLOCK{len(placeholders)}END"
-        placeholders[key] = match.group(0)
-        return key
-
-    text_for_trans = re.sub(r"【日本時間:.*?（元:.*?）", hide_jst_block, converted)
-    clean_text = text_for_trans[:1200]
-
-    # 3. 日本語へ翻訳
+    t_text = re.sub(r"【日本時間:.*?（元:.*?）", hide, converted)[:1200]
     time.sleep(2)
-    translated = None
+    res = None
     try:
-        translated = GoogleTranslator(source="auto", target="ja").translate(clean_text)
-    except Exception as e:
-        print("Google翻訳制限のため予備エンジンへ切替:", e)
+        res = GoogleTranslator(source="auto", target="ja").translate(t_text)
+    except Exception:
+        pass
 
-    if not translated:
+    if not res:
         try:
-            chunks = [clean_text[i:i+450] for i in range(0, len(clean_text), 450)]
-            translated_chunks = []
-            for chunk in chunks:
-                time.sleep(1)
-                t = MyMemoryTranslator(source="en-GB", target="ja-JP").translate(chunk)
-                translated_chunks.append(t if t else chunk)
-            translated = "".join(translated_chunks)
-        except Exception as e2:
-            print("予備翻訳エラー:", e2)
-            translated = clean_text
+            chunks = [t_text[i:i+450] for i in range(0, len(t_text), 450)]
+            res = "".join([MyMemoryTranslator(source="en-GB", target="ja-JP").translate(c) or c for c in chunks])
+        except Exception:
+            res = t_text
 
-    # 4. 退避していた【日本時間: 12/03 16:30 ~ 12/03 17:30 JST】をそのまま元に戻す
-    for key, original_jst in placeholders.items():
-        translated = translated.replace(key, original_jst)
-        translated = translated.replace(key.lower(), original_jst)
+    for k, orig in holders.items():
+        res = res.replace(k, orig).replace(k.lower(), orig)
+    return res
 
-    return translated
-
-def clean_article_body(raw_text, title):
-    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+def clean_body(raw_text, title):
+    lines = [l.strip() for l in raw_text.splitlines() if l.strip()]
     filtered = []
-    skip_words = [
-        "Global Gaming Services", "Com2uS Platform", "Copyright", "All Right Reserved",
-        "Mobile Ver.", "Notice/Event", "All Games", "List", "Prev", "Next"
-    ]
+    skips = ["Global Gaming Services", "Com2uS Platform", "Copyright", "All Right Reserved", "Mobile Ver.", "Notice/Event", "All Games", "List", "Prev", "Next"]
     started = False
-    for line in lines:
-        if title[:15] in line:
+    for l in lines:
+        if title[:15] in l:
             started = True
         if started:
-            if any(w in line for w in skip_words):
-                if "List" == line or "Copyright" in line:
+            if any(w in l for w in skips):
+                if l == "List" or "Copyright" in l:
                     break
                 continue
-            filtered.append(line)
-    result = "\n".join(filtered) if filtered else "\n".join(lines[:30])
-    return result
+            filtered.append(l)
+    return "\n".join(filtered) if filtered else "\n".join(lines[:30])
 
-def fetch_notices_with_details():
+def fetch_notices():
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-dev-shm-usage"
-            ]
-        )
-        context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            viewport={"width": 1280, "height": 800},
-            locale="ja-JP"
-        )
-        context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-
-        page = context.new_page()
+        browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled", "--no-sandbox", "--disable-dev-shm-usage"])
+        ctx = browser.new_context(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", viewport={"width": 1280, "height": 800}, locale="ja-JP")
+        ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+        page = ctx.new_page()
 
         page.goto(TOP_URL, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(3000)
         page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(6000)
 
-        body_text = page.locator("body").inner_text()
-        lines_all = [line.strip() for line in body_text.splitlines() if line.strip()]
-        
+        lines = [l.strip() for l in page.locator("body").inner_text().splitlines() if l.strip()]
         notices = []
-        for i, line in enumerate(lines_all):
-            if any(y in line for y in ["2024-", "2025-", "2026-", "2027-", "2024.", "2025.", "2026.", "2027."]):
-                if len(line) <= 12 and i > 0:
-                    raw_title = lines_all[i-1]
-                    entry = f"{raw_title} ({line})"
-                else:
-                    raw_title = line
-                    entry = line
+        for i, l in enumerate(lines):
+            if any(y in l for y in ["2024-", "2025-", "2026-", "2027-", "2024.", "2025.", "2026.", "2027."]):
+                raw_t = lines[i-1] if (len(l) <= 12 and i > 0) else l
+                entry = f"{raw_t} ({l})" if (len(l) <= 12 and i > 0) else l
                 if entry not in [n["id"] for n in notices] and len(entry) > 8:
-                    notices.append({"id": entry, "raw_title": raw_title})
+                    notices.append({"id": entry, "title": raw_t})
 
-        if os.path.exists(DATA_FILE):
-            with open(DATA_FILE, "r", encoding="utf-8") as f:
-                last_ids = json.load(f)
-        else:
-            last_ids = []
+        last_ids = json.load(open(DATA_FILE, "r", encoding="utf-8")) if os.path.exists(DATA_FILE) else []
+        new_list = [n for n in notices if n["id"] not in last_ids and is_target_notice(n["title"])]
 
-        new_notices = [
-            n for n in notices
-            if n["id"] not in last_ids and is_target_notice(n["raw_title"])
-        ]
-        print(f"新着の対象記事数（Maintenance / Patch Notes）: {len(new_notices)}件")
-
-        detailed_new_items = []
-        for item in new_notices[:3]:
+        details = []
+        for item in new_list[:3]:
             try:
-                search_key = item["raw_title"][:25]
-                target_elem = page.get_by_text(search_key, exact=False).first
-                target_elem.click(timeout=10000)
+                page.get_by_text(item["title"][:25], exact=False).first.click(timeout=10000)
                 page.wait_for_timeout(5000)
+                details.append({"id": item["id"], "url": page.url, "body": clean_body(page.locator("body").inner_text(), item["title"])})
+                page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(4000)
+            except Exception:
+                details.append({"id": item["id"], "url": TARGET_URL, "body": ""})
 
-                article_url = page.url
+        browser.close()
+        return [n["id"] for n in notices], details
+
+def main():
+    all_ids, new_items = fetch_notices()
+    if not all_ids:
+        return
+    for item in new_items:
+        ja_title = translate_to_ja(item["id"])
+        if item["body"]:
+            ja_body = translate_to_ja(item["body"])[:1500]
+            msg = f"🔔 **The World Of Magic 新着お知らせ**\n**{ja_title}**\n{item['url']}\n━━━━━━━━━━━━━━\n{ja_body}"
+        else:
+            msg = f"🔔 **The World Of Magic 新着お知らせ**\n**{ja_title}**\n{item['url']}"
+        requests.post(WEBHOOK_URL, json={"content": msg})
+
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(all_ids, f, ensure_ascii=False, indent=2)
+
+if __name__ == "__main__":
+    main()
